@@ -1,3 +1,15 @@
+# The Search For Speed Analyzer — v0.5.15
+
+### Fast Saved Stints Browser, Smooth Scrolling & Instant Deletions:
+* **Eliminated Per-Frame Disk Scans:**
+  * Removed recursive `iRacing\setups` `.sto` directory scans and per-row file path lookups that previously ran on every row of the Saved Stints table on every UI frame (and inside the Stint Analyzer modal); setup and stint file locations are now resolved strictly on click.
+* **Virtualized Scrolling & Cached Filtering:**
+  * Upgraded the Saved Stints table to virtualized vertical scrolling with sticky column headers and cached filter/search indices—rendering only the visible rows with zero per-frame record cloning, keeping scrolling smooth even with hundreds of saved stints.
+* **Instant Non-Blocking Stint Deletions:**
+  * Deleting saved stints now removes rows immediately in memory while coalescing file cleanup and compact `stint_database.json` writes on a dedicated background I/O worker instead of reading and JSON-parsing every file in `stints/` on the UI thread.
+
+---
+
 # The Search For Speed Analyzer — v0.5.12
 
 ### Immediate Post-Exit Tire Checks & Pit-Exit Popup Focus:

@@ -764,6 +764,7 @@ impl WarRoomApp {
                 updated_existing_db = true;
             }
             if let Some(rec_copy) = cloned_for_file {
+                self.stint_db.mark_dirty();
                 let _ = self.stint_db.write_individual_stint_file(&rec_copy);
                 self.stint_db.save();
             }
@@ -1741,6 +1742,7 @@ impl WarRoomApp {
             if !saved_id_to_update.is_empty() {
                 if let Some(rec) = self.stint_db.records.iter_mut().find(|r| r.id == saved_id_to_update) {
                     rec.stint.notes = new_notes;
+                    self.stint_db.mark_dirty();
                     self.stint_db.save();
                 }
             }
@@ -2213,19 +2215,6 @@ impl WarRoomApp {
                             } else {
                                 &s.player_raw_setup_path
                             };
-                            let sto_file_path = crate::setup_file::resolve_sto_file(
-                                stint_raw_path,
-                                setup_display,
-                                &drv_ref.car_path,
-                                &drv_ref.driver_name,
-                            ).or_else(|| {
-                                crate::setup_file::resolve_sto_file(
-                                    stint_raw_path,
-                                    setup_display,
-                                    &s.player_car_path,
-                                    &s.car_name,
-                                )
-                            });
 
                             ui.add_space(4.0);
                             let save_sto_btn = egui::Button::new(
@@ -2275,6 +2264,19 @@ impl WarRoomApp {
                                 .on_hover_text("Open and highlight this setup in Windows File Explorer")
                                 .clicked()
                             {
+                                let sto_file_path = crate::setup_file::resolve_sto_file(
+                                    stint_raw_path,
+                                    setup_display,
+                                    &drv_ref.car_path,
+                                    &drv_ref.driver_name,
+                                ).or_else(|| {
+                                    crate::setup_file::resolve_sto_file(
+                                        stint_raw_path,
+                                        setup_display,
+                                        &s.player_car_path,
+                                        &s.car_name,
+                                    )
+                                });
                                 if let Some(ref sto_p) = sto_file_path {
                                     crate::stint_db::reveal_file_in_explorer(sto_p);
                                 } else {
@@ -2601,6 +2603,7 @@ impl WarRoomApp {
                 if !saved_id_to_update.is_empty() {
                     if let Some(rec) = self.stint_db.records.iter_mut().find(|r| r.id == saved_id_to_update) {
                         rec.stint.notes = new_notes;
+                        self.stint_db.mark_dirty();
                         self.stint_db.save();
                     }
                 }

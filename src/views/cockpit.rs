@@ -4,7 +4,6 @@ use crate::formatters::*;
 use crate::models::*;
 use crate::views::*;
 use egui_extras::{Column, TableBuilder};
-use crate::stint_db;
 use crate::telemetry::is_real_track_name;
 use crate::views::stint_modal::render_tire_corner_card;
 
@@ -193,7 +192,7 @@ impl WarRoomApp {
                     .show(ui, |ui| {
                         let mut remove_imported_stint_num: Option<i32> = None;
                         let saved_track_count = if is_real_track_name(&s.track_name) {
-                            self.stint_db.records.iter().filter(|r| stint_db::tracks_match(&r.track_name, &s.track_name)).count()
+                            self.stint_db.count_for_track(&s.track_name)
                         } else {
                             self.stint_db.records.len()
                         };

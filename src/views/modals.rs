@@ -1326,6 +1326,69 @@ impl WarRoomApp {
     }
 
 
+        fn refresh_stint_db_ui_cache(
+            &mut self,
+            track_name: &str,
+            has_real_track: bool,
+            filter_current_track: bool,
+        ) {
+            let rev = self.stint_db.revision();
+            if self.stint_db_ui_cache.initialized
+                && self.stint_db_ui_cache.db_revision == rev
+                && self.stint_db_ui_cache.track_name == track_name
+                && self.stint_db_ui_cache.filter_current_track == filter_current_track
+                && self.stint_db_ui_cache.search_query == self.stint_db_search_query
+            {
+                return;
+            }
+
+            let cur_track_key = if has_real_track {
+                stint_db::normalize_track_key(track_name)
+            } else {
+                String::new()
+            };
+            let query = self.stint_db_search_query.trim().to_lowercase();
+            let has_query = !query.is_empty();
+
+            self.stint_db_ui_cache.filtered_indices.clear();
+            self.stint_db_ui_cache.filtered_track_matches.clear();
+            let mut track_count = 0usize;
+
+            for (idx, r) in self.stint_db.records.iter().enumerate() {
+                let is_track_match = has_real_track
+                    && !cur_track_key.is_empty()
+                    && !stint_db::is_placeholder_track(&r.track_name)
+                    && stint_db::normalize_track_key(&r.track_name) == cur_track_key;
+                if is_track_match {
+                    track_count += 1;
+                }
+                if filter_current_track && !is_track_match {
+                    continue;
+                }
+                if has_query {
+                    let matched = r.track_name.to_lowercase().contains(&query)
+                        || r.car_name.to_lowercase().contains(&query)
+                        || r.setup_name.to_lowercase().contains(&query)
+                        || r.driver_name.to_lowercase().contains(&query)
+                        || r.stint.notes.to_lowercase().contains(&query);
+                    if !matched {
+                        continue;
+                    }
+                }
+                self.stint_db_ui_cache.filtered_indices.push(idx);
+                self.stint_db_ui_cache.filtered_track_matches.push(is_track_match);
+            }
+
+            self.stint_db_ui_cache.initialized = true;
+            self.stint_db_ui_cache.db_revision = rev;
+            self.stint_db_ui_cache.track_name.clear();
+            self.stint_db_ui_cache.track_name.push_str(track_name);
+            self.stint_db_ui_cache.filter_current_track = filter_current_track;
+            self.stint_db_ui_cache.search_query.clear();
+            self.stint_db_ui_cache.search_query.push_str(&self.stint_db_search_query);
+            self.stint_db_ui_cache.current_track_count = track_count;
+        }
+
         pub(crate) fn render_stint_db_modal(&mut self, ctx: &egui::Context, s: &WarRoomState) {
         if !self.show_stint_db_modal {
             return;
@@ -1343,17 +1406,15 @@ impl WarRoomApp {
         let col_scale = self.settings.ui_col_scale();
         let btn_h = self.settings.ui_btn_height(26.0);
         let tbl_hdr_h = self.settings.ui_row_height(28.0);
-        let tbl_row_h = self.settings.ui_row_height(34.0);
+        let tbl_row_h = (52.0 + self.settings.font_size_offset * 2.5).max(self.settings.ui_row_height(48.0));
 
         let has_real_track = is_real_track_name(&s.track_name);
         let filter_current_track = self.stint_db_filter_current_track && has_real_track;
 
+        self.refresh_stint_db_ui_cache(&s.track_name, has_real_track, filter_current_track);
+
         let total_saved = self.stint_db.records.len();
-        let current_track_count = if has_real_track {
-            self.stint_db.count_for_track(&s.track_name)
-        } else {
-            0
-        };
+        let current_track_count = self.stint_db_ui_cache.current_track_count;
 
         let screen_rect = ctx.screen_rect();
         let win_w = (screen_rect.width() * 0.92).clamp(1100.0, 1680.0);
@@ -1366,9 +1427,11 @@ impl WarRoomApp {
         let mut action_compare: Option<stint_db::SavedStintRecord> = None;
         let mut action_share: Option<stint_db::SavedStintRecord> = None;
         let mut action_export_as: Option<stint_db::SavedStintRecord> = None;
+        let mut action_reveal_stint_file: Option<stint_db::SavedStintRecord> = None;
         let mut action_import_file: Option<std::path::PathBuf> = None;
         let mut action_delete_id: Option<String> = None;
         let mut action_export_sto: Option<(String, String, String, String)> = None;
+        let mut action_reveal_sto: Option<(String, String, String)> = None;
 
         egui::Window::new("📂 Saved Stints Database · Track Re-Import & Share")
             .id(egui::Id::new("stint_database_modal_window_v4"))
@@ -1717,38 +1780,18 @@ impl WarRoomApp {
 
                 ui.add_space(8.0);
 
-                let query = self.stint_db_search_query.trim().to_lowercase();
-                let filtered_records: Vec<stint_db::SavedStintRecord> = self
-                    .stint_db
-                    .records
-                    .iter()
-                    .filter(|r| {
-                        if filter_current_track && !stint_db::tracks_match(&r.track_name, &s.track_name) {
-                            return false;
-                        }
-                        if !query.is_empty() {
-                            let m_track = r.track_name.to_lowercase().contains(&query);
-                            let m_car = r.car_name.to_lowercase().contains(&query);
-                            let m_setup = r.setup_name.to_lowercase().contains(&query);
-                            let m_drv = r.driver_name.to_lowercase().contains(&query);
-                            let m_notes = r.stint.notes.to_lowercase().contains(&query);
-                            if !(m_track || m_car || m_setup || m_drv || m_notes) {
-                                return false;
-                            }
-                        }
-                        true
-                    })
-                    .cloned()
-                    .collect();
+                let active_filter_current_track = self.stint_db_filter_current_track && has_real_track;
+                self.refresh_stint_db_ui_cache(&s.track_name, has_real_track, active_filter_current_track);
+                let total_saved_now = self.stint_db.records.len();
 
-                if filtered_records.is_empty() {
+                if self.stint_db_ui_cache.filtered_indices.is_empty() {
                     egui::Frame::none()
                         .fill(elevated)
                         .rounding(egui::Rounding::same(10.0))
                         .inner_margin(24.0)
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
-                                if filter_current_track {
+                                if active_filter_current_track {
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "No saved stints found for current track ({}) yet.",
@@ -1766,14 +1809,14 @@ impl WarRoomApp {
                                         .color(muted)
                                         .size(ui_size(12.0)),
                                     );
-                                    if total_saved > 0 {
+                                    if total_saved_now > 0 {
                                         ui.add_space(10.0);
                                         if ui
                                             .add(
                                                 egui::Button::new(
                                                     egui::RichText::new(format!(
                                                         "🌎 Show All Saved Stints ({})",
-                                                        total_saved
+                                                        total_saved_now
                                                     ))
                                                     .color(white)
                                                     .size(ui_size(12.0)),
@@ -1806,6 +1849,7 @@ impl WarRoomApp {
                 } else {
                     let player_drv = s.drivers.get(&s.player_car_idx);
                     let avail_h = (ui.available_height() - 10.0).max(200.0);
+                    let body_max_h = (avail_h - tbl_hdr_h - 12.0).max(160.0);
 
                     let (table_bg, table_stroke) = if self.settings.is_dark_theme() {
                         (egui::Color32::from_rgb(14, 17, 23), egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10))
@@ -1813,20 +1857,28 @@ impl WarRoomApp {
                         (self.settings.panel_color(), self.settings.divider_color())
                     };
 
+                    let records = &self.stint_db.records;
+                    let filtered_indices = &self.stint_db_ui_cache.filtered_indices;
+                    let filtered_track_matches = &self.stint_db_ui_cache.filtered_track_matches;
+                    let total_rows = filtered_indices.len();
+
                     egui::Frame::none()
                         .fill(table_bg)
                         .stroke(egui::Stroke::new(1.0, table_stroke))
                         .rounding(egui::Rounding::same(10.0))
                         .inner_margin(10.0)
                         .show(ui, |ui| {
-                            egui::ScrollArea::both()
+                            egui::ScrollArea::horizontal()
+                                .id_source("stint_db_table_hscroll")
                                 .auto_shrink([false, false])
-                                .max_height(avail_h)
                                 .show(ui, |ui| {
                                     TableBuilder::new(ui)
                                         .striped(true)
                                         .resizable(true)
-                                        .vscroll(false)
+                                        .vscroll(true)
+                                        .auto_shrink([false, false])
+                                        .min_scrolled_height(160.0)
+                                        .max_scroll_height(body_max_h)
                                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                                         .column(Column::initial(115.0 * col_scale).at_least(95.0))  // Saved Date
                                         .column(Column::initial(180.0 * col_scale).at_least(130.0)) // Track & Car
@@ -1848,9 +1900,16 @@ impl WarRoomApp {
                                             header.col(|ui| { ui.label(egui::RichText::new("Pit Tires").color(muted).size(ui_size(11.5))); });
                                             header.col(|ui| { ui.label(egui::RichText::new("Actions (Re-Import / Compare / Share File / Show / Export)").color(muted).size(ui_size(11.5))); });
                                         })
-                                        .body(|mut body| {
-                                            for (row_idx, rec) in filtered_records.iter().enumerate() {
-                                                let is_track_match = has_real_track && stint_db::tracks_match(&rec.track_name, &s.track_name);
+                                        .body(|body| {
+                                            body.rows(tbl_row_h, total_rows, |mut row| {
+                                                let row_idx = row.index();
+                                                let Some(&rec_idx) = filtered_indices.get(row_idx) else {
+                                                    return;
+                                                };
+                                                let Some(rec) = records.get(rec_idx) else {
+                                                    return;
+                                                };
+                                                let is_track_match = filtered_track_matches.get(row_idx).copied().unwrap_or(false);
                                                 let already_imported_num = player_drv.and_then(|d| {
                                                     d.stints
                                                         .iter()
@@ -1858,49 +1917,43 @@ impl WarRoomApp {
                                                         .map(|st| st.stint_number)
                                                 });
 
-                                                body.row(tbl_row_h, |mut row| {
-                                                    // 1. Saved Date
-                                                    row.col(|ui| {
-                                                        ui.label(egui::RichText::new(&rec.saved_at_display).color(muted).size(ui_size(11.5)));
-                                                    });
+                                                // 1. Saved Date
+                                                row.col(|ui| {
+                                                    ui.label(egui::RichText::new(&rec.saved_at_display).color(muted).size(ui_size(11.5)));
+                                                });
 
-                                                    // 2. Track & Car
-                                                    row.col(|ui| {
-                                                        ui.vertical(|ui| {
-                                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                                            ui.horizontal(|ui| {
-                                                                ui.label(egui::RichText::new(&rec.track_name).color(white).strong().size(ui_size(12.0)));
-                                                                if is_track_match {
-                                                                    egui::Frame::none()
-                                                                        .fill(with_alpha(green, 34))
-                                                                        .rounding(egui::Rounding::same(4.0))
-                                                                        .inner_margin(egui::Margin::symmetric(4.0, 1.0))
-                                                                        .show(ui, |ui| {
-                                                                            ui.label(egui::RichText::new("MATCH").color(green).strong().size(ui_size(9.5)));
-                                                                        });
-                                                                }
-                                                            });
-                                                            ui.label(egui::RichText::new(&rec.car_name).color(muted).size(ui_size(10.5)));
-                                                        });
-                                                    });
-
-                                                    // 3. Setup & Driver
-                                                    row.col(|ui| {
-                                                        ui.vertical(|ui| {
-                                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                                            ui.label(egui::RichText::new(&rec.setup_name).color(primary).strong().size(ui_size(11.5)));
-                                                            let drv_txt = format!("#{} {} · {}", rec.car_num, rec.driver_name, rec.session_type);
-                                                            let resp = ui.label(egui::RichText::new(drv_txt).color(muted).size(ui_size(10.5)));
-                                                            if !rec.stint.notes.is_empty() {
-                                                                resp.on_hover_text(format!("Notes: {}", rec.stint.notes));
+                                                // 2. Track & Car
+                                                row.col(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(egui::RichText::new(&rec.track_name).color(white).strong().size(ui_size(12.0)));
+                                                            if is_track_match {
+                                                                egui::Frame::none()
+                                                                    .fill(with_alpha(green, 34))
+                                                                    .rounding(egui::Rounding::same(4.0))
+                                                                    .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                                                                    .show(ui, |ui| {
+                                                                        ui.label(egui::RichText::new("MATCH").color(green).strong().size(ui_size(9.5)));
+                                                                    });
                                                             }
+                                                        });
+                                                        ui.label(egui::RichText::new(&rec.car_name).color(muted).size(ui_size(10.5)));
+                                                    });
+                                                });
 
-                                                            let sto_opt = crate::setup_file::resolve_sto_file(
-                                                                &rec.stint.raw_setup_path,
-                                                                &rec.setup_name,
-                                                                "",
-                                                                &rec.car_name,
-                                                            );
+                                                // 3. Setup & Driver
+                                                row.col(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                                        ui.label(egui::RichText::new(&rec.setup_name).color(primary).strong().size(ui_size(11.5)));
+                                                        let drv_txt = format!("#{} {} · {}", rec.car_num, rec.driver_name, rec.session_type);
+                                                        let resp = ui.label(egui::RichText::new(drv_txt).color(muted).size(ui_size(10.5)));
+                                                        if !rec.stint.notes.is_empty() {
+                                                            resp.on_hover_text(format!("Notes: {}", rec.stint.notes));
+                                                        }
+
+                                                        ui.push_id(("stint_db_row_sto", &rec.id), |ui| {
                                                             ui.horizontal(|ui| {
                                                                 ui.spacing_mut().item_spacing.x = 2.0;
                                                                 if ui
@@ -1919,168 +1972,169 @@ impl WarRoomApp {
                                                                         rec.car_name.clone(),
                                                                     ));
                                                                 }
-                                                                if let Some(ref sto_p) = sto_opt {
-                                                                    if ui
-                                                                        .add(
-                                                                            egui::Button::new(egui::RichText::new("📂").color(muted).size(ui_size(9.5)))
-                                                                                .fill(with_alpha(elevated, 180))
-                                                                                .rounding(egui::Rounding::same(3.0)),
-                                                                        )
-                                                                        .on_hover_text("Highlight setup file in Windows File Explorer")
-                                                                        .clicked()
-                                                                    {
-                                                                        crate::stint_db::reveal_file_in_explorer(sto_p);
-                                                                    }
-                                                                }
-                                                            });
-                                                        });
-                                                    });
-
-                                                    // 4. Laps
-                                                    row.col(|ui| {
-                                                        ui.label(egui::RichText::new(format!("{}", rec.stint.laps_completed)).color(white).strong().size(ui_size(12.5)));
-                                                    });
-
-                                                    // 5. Fastest
-                                                    row.col(|ui| {
-                                                        ui.label(egui::RichText::new(format_time(rec.stint.fast_lap)).color(green).strong().size(ui_size(12.5)));
-                                                    });
-
-                                                    // 6. Full Avg
-                                                    row.col(|ui| {
-                                                        ui.label(egui::RichText::new(format_time(rec.stint.full_average())).color(white).size(ui_size(12.5)));
-                                                    });
-
-                                                    // 7. Fuel/Lap
-                                                    row.col(|ui| {
-                                                        let f_rate = rec.stint.fuel_per_lap() * fuel_conv;
-                                                        let f_str = if f_rate > 0.0005 {
-                                                            format!("{:.3} {}", f_rate, fuel_unit_str)
-                                                        } else {
-                                                            "—".to_string()
-                                                        };
-                                                        ui.label(egui::RichText::new(f_str).color(white).size(ui_size(11.5)));
-                                                    });
-
-                                                    // 8. Pit Tires
-                                                    row.col(|ui| {
-                                                        let badge_txt = if rec.stint.tires.lf.has_wear() || rec.stint.tires.rf.has_wear() {
-                                                            let lf_w = (rec.stint.tires.lf.wear_l + rec.stint.tires.lf.wear_m + rec.stint.tires.lf.wear_r) / 3.0;
-                                                            let rf_w = (rec.stint.tires.rf.wear_l + rec.stint.tires.rf.wear_m + rec.stint.tires.rf.wear_r) / 3.0;
-                                                            Some(format!("✓ {:.0}/{:.0}%", lf_w, rf_w))
-                                                        } else if rec.stint.tires.has_wear() {
-                                                            let lr_w = (rec.stint.tires.lr.wear_l + rec.stint.tires.lr.wear_m + rec.stint.tires.lr.wear_r) / 3.0;
-                                                            let rr_w = (rec.stint.tires.rr.wear_l + rec.stint.tires.rr.wear_m + rec.stint.tires.rr.wear_r) / 3.0;
-                                                            Some(format!("✓ {:.0}/{:.0}% R", lr_w, rr_w))
-                                                        } else if rec.stint.tires.has_temps() {
-                                                            Some("✓ Temps".to_string())
-                                                        } else {
-                                                            None
-                                                        };
-                                                        if let Some(txt) = badge_txt {
-                                                            egui::Frame::none()
-                                                                .fill(with_alpha(secondary, 36))
-                                                                .rounding(egui::Rounding::same(4.0))
-                                                                .inner_margin(egui::Margin::symmetric(5.0, 1.5))
-                                                                .show(ui, |ui| {
-                                                                    ui.label(egui::RichText::new(txt).color(secondary).strong().size(ui_size(10.5)));
-                                                                });
-                                                        } else {
-                                                            ui.label(egui::RichText::new("—").color(muted).size(ui_size(11.5)));
-                                                        }
-                                                    });
-
-                                                    // 9. Actions
-                                                    row.col(|ui| {
-                                                        ui.push_id(("stint_db_row_actions", row_idx, &rec.id), |ui| {
-                                                            ui.horizontal(|ui| {
-                                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                                let reimp_label = if let Some(imp_n) = already_imported_num {
-                                                                    format!("✓ IMP {}", (imp_n - 100).max(1))
-                                                                } else {
-                                                                    "📥 Re-Import".to_string()
-                                                                };
-                                                                let reimp_btn = egui::Button::new(
-                                                                    egui::RichText::new(reimp_label)
-                                                                        .color(if already_imported_num.is_some() { white } else { egui::Color32::BLACK })
-                                                                        .size(ui_size(11.5))
-                                                                        .strong(),
-                                                                )
-                                                                .fill(if already_imported_num.is_some() { with_alpha(green, 150) } else { primary })
-                                                                .rounding(egui::Rounding::same(5.0));
-
-                                                                if ui
-                                                                    .add(reimp_btn)
-                                                                    .on_hover_text("Load this saved stint into the active session (Cockpit & Grid) as a reference stint")
-                                                                    .clicked()
-                                                                {
-                                                                    action_reimport = Some(rec.clone());
-                                                                }
-
                                                                 if ui
                                                                     .add(
-                                                                        egui::Button::new(egui::RichText::new("⚖ Compare").color(white).size(ui_size(11.5)))
-                                                                            .fill(elevated)
-                                                                            .rounding(egui::Rounding::same(5.0)),
+                                                                        egui::Button::new(egui::RichText::new("📂").color(muted).size(ui_size(9.5)))
+                                                                            .fill(with_alpha(elevated, 180))
+                                                                            .rounding(egui::Rounding::same(3.0)),
                                                                     )
-                                                                    .on_hover_text("Re-import and immediately open in Side-by-Side Stint Comparison")
+                                                                    .on_hover_text("Locate and highlight this .sto setup file in Windows File Explorer")
                                                                     .clicked()
                                                                 {
-                                                                    action_compare = Some(rec.clone());
-                                                                }
-
-                                                                if ui
-                                                                    .add(
-                                                                        egui::Button::new(egui::RichText::new("📎 Share File").color(white).size(ui_size(11.5)))
-                                                                            .fill(elevated)
-                                                                            .rounding(egui::Rounding::same(5.0)),
-                                                                    )
-                                                                    .on_hover_text("Copy the .s4s.json stint file to Windows Clipboard (press Ctrl+V in Discord or Explorer to attach the file)")
-                                                                    .clicked()
-                                                                {
-                                                                    action_share = Some(rec.clone());
-                                                                }
-
-                                                                let file_path = self.stint_db.record_file_path(&rec);
-                                                                if ui
-                                                                    .add(
-                                                                        egui::Button::new(egui::RichText::new("📂 Show").color(white).size(ui_size(11.5)))
-                                                                            .fill(elevated)
-                                                                            .rounding(egui::Rounding::same(5.0)),
-                                                                    )
-                                                                    .on_hover_text("Locate and highlight this stint file (.s4s.json) in Windows Explorer to drag-and-drop into Discord")
-                                                                    .clicked()
-                                                                {
-                                                                    stint_db::reveal_file_in_explorer(&file_path);
-                                                                }
-
-                                                                if ui
-                                                                    .add(
-                                                                        egui::Button::new(egui::RichText::new("💾").color(muted).size(ui_size(11.5)))
-                                                                            .fill(elevated)
-                                                                            .rounding(egui::Rounding::same(5.0)),
-                                                                    )
-                                                                    .on_hover_text("Export a copy of this .s4s.json stint file to any folder on your PC")
-                                                                    .clicked()
-                                                                {
-                                                                    action_export_as = Some(rec.clone());
-                                                                }
-
-                                                                if ui
-                                                                    .add(
-                                                                        egui::Button::new(egui::RichText::new("🗑").color(muted).size(ui_size(11.5)))
-                                                                            .fill(egui::Color32::TRANSPARENT),
-                                                                    )
-                                                                    .on_hover_text("Delete this stint from local database")
-                                                                    .clicked()
-                                                                {
-                                                                    action_delete_id = Some(rec.id.clone());
+                                                                    action_reveal_sto = Some((
+                                                                        rec.stint.raw_setup_path.clone(),
+                                                                        rec.setup_name.clone(),
+                                                                        rec.car_name.clone(),
+                                                                    ));
                                                                 }
                                                             });
                                                         });
                                                     });
                                                 });
-                                            }
+
+                                                // 4. Laps
+                                                row.col(|ui| {
+                                                    ui.label(egui::RichText::new(format!("{}", rec.stint.laps_completed)).color(white).strong().size(ui_size(12.5)));
+                                                });
+
+                                                // 5. Fastest
+                                                row.col(|ui| {
+                                                    ui.label(egui::RichText::new(format_time(rec.stint.fast_lap)).color(green).strong().size(ui_size(12.5)));
+                                                });
+
+                                                // 6. Full Avg
+                                                row.col(|ui| {
+                                                    ui.label(egui::RichText::new(format_time(rec.stint.full_average())).color(white).size(ui_size(12.5)));
+                                                });
+
+                                                // 7. Fuel/Lap
+                                                row.col(|ui| {
+                                                    let f_rate = rec.stint.fuel_per_lap() * fuel_conv;
+                                                    let f_str = if f_rate > 0.0005 {
+                                                        format!("{:.3} {}", f_rate, fuel_unit_str)
+                                                    } else {
+                                                        "—".to_string()
+                                                    };
+                                                    ui.label(egui::RichText::new(f_str).color(white).size(ui_size(11.5)));
+                                                });
+
+                                                // 8. Pit Tires
+                                                row.col(|ui| {
+                                                    let badge_txt = if rec.stint.tires.lf.has_wear() || rec.stint.tires.rf.has_wear() {
+                                                        let lf_w = (rec.stint.tires.lf.wear_l + rec.stint.tires.lf.wear_m + rec.stint.tires.lf.wear_r) / 3.0;
+                                                        let rf_w = (rec.stint.tires.rf.wear_l + rec.stint.tires.rf.wear_m + rec.stint.tires.rf.wear_r) / 3.0;
+                                                        Some(format!("✓ {:.0}/{:.0}%", lf_w, rf_w))
+                                                    } else if rec.stint.tires.has_wear() {
+                                                        let lr_w = (rec.stint.tires.lr.wear_l + rec.stint.tires.lr.wear_m + rec.stint.tires.lr.wear_r) / 3.0;
+                                                        let rr_w = (rec.stint.tires.rr.wear_l + rec.stint.tires.rr.wear_m + rec.stint.tires.rr.wear_r) / 3.0;
+                                                        Some(format!("✓ {:.0}/{:.0}% R", lr_w, rr_w))
+                                                    } else if rec.stint.tires.has_temps() {
+                                                        Some("✓ Temps".to_string())
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some(txt) = badge_txt {
+                                                        egui::Frame::none()
+                                                            .fill(with_alpha(secondary, 36))
+                                                            .rounding(egui::Rounding::same(4.0))
+                                                            .inner_margin(egui::Margin::symmetric(5.0, 1.5))
+                                                            .show(ui, |ui| {
+                                                                ui.label(egui::RichText::new(txt).color(secondary).strong().size(ui_size(10.5)));
+                                                            });
+                                                    } else {
+                                                        ui.label(egui::RichText::new("—").color(muted).size(ui_size(11.5)));
+                                                    }
+                                                });
+
+                                                // 9. Actions
+                                                row.col(|ui| {
+                                                    ui.push_id(("stint_db_row_actions", &rec.id), |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                                            let reimp_label = if let Some(imp_n) = already_imported_num {
+                                                                format!("✓ IMP {}", (imp_n - 100).max(1))
+                                                            } else {
+                                                                "📥 Re-Import".to_string()
+                                                            };
+                                                            let reimp_btn = egui::Button::new(
+                                                                egui::RichText::new(reimp_label)
+                                                                    .color(if already_imported_num.is_some() { white } else { egui::Color32::BLACK })
+                                                                    .size(ui_size(11.5))
+                                                                    .strong(),
+                                                            )
+                                                            .fill(if already_imported_num.is_some() { with_alpha(green, 150) } else { primary })
+                                                            .rounding(egui::Rounding::same(5.0));
+
+                                                            if ui
+                                                                .add(reimp_btn)
+                                                                .on_hover_text("Load this saved stint into the active session (Cockpit & Grid) as a reference stint")
+                                                                .clicked()
+                                                            {
+                                                                action_reimport = Some(rec.clone());
+                                                            }
+
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(egui::RichText::new("⚖ Compare").color(white).size(ui_size(11.5)))
+                                                                        .fill(elevated)
+                                                                        .rounding(egui::Rounding::same(5.0)),
+                                                                )
+                                                                .on_hover_text("Re-import and immediately open in Side-by-Side Stint Comparison")
+                                                                .clicked()
+                                                            {
+                                                                action_compare = Some(rec.clone());
+                                                            }
+
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(egui::RichText::new("📎 Share File").color(white).size(ui_size(11.5)))
+                                                                        .fill(elevated)
+                                                                        .rounding(egui::Rounding::same(5.0)),
+                                                                )
+                                                                .on_hover_text("Copy the .s4s.json stint file to Windows Clipboard (press Ctrl+V in Discord or Explorer to attach the file)")
+                                                                .clicked()
+                                                            {
+                                                                action_share = Some(rec.clone());
+                                                            }
+
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(egui::RichText::new("📂 Show").color(white).size(ui_size(11.5)))
+                                                                        .fill(elevated)
+                                                                        .rounding(egui::Rounding::same(5.0)),
+                                                                )
+                                                                .on_hover_text("Locate and highlight this stint file (.s4s.json) in Windows Explorer to drag-and-drop into Discord")
+                                                                .clicked()
+                                                            {
+                                                                action_reveal_stint_file = Some(rec.clone());
+                                                            }
+
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(egui::RichText::new("💾").color(muted).size(ui_size(11.5)))
+                                                                        .fill(elevated)
+                                                                        .rounding(egui::Rounding::same(5.0)),
+                                                                )
+                                                                .on_hover_text("Export a copy of this .s4s.json stint file to any folder on your PC")
+                                                                .clicked()
+                                                            {
+                                                                action_export_as = Some(rec.clone());
+                                                            }
+
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(egui::RichText::new("🗑").color(muted).size(ui_size(11.5)))
+                                                                        .fill(egui::Color32::TRANSPARENT),
+                                                                )
+                                                                .on_hover_text("Delete this stint from local database")
+                                                                .clicked()
+                                                            {
+                                                                action_delete_id = Some(rec.id.clone());
+                                                            }
+                                                        });
+                                                    });
+                                                });
+                                            });
                                         });
                                 });
                         });
@@ -2184,6 +2238,11 @@ impl WarRoomApp {
             }
         }
 
+        if let Some(rec) = action_reveal_stint_file {
+            let file_path = self.stint_db.record_file_path(&rec);
+            stint_db::reveal_file_in_explorer(&file_path);
+        }
+
         if let Some(rec) = action_export_as {
             let default_name = self.stint_db.record_file_path(&rec)
                 .file_name()
@@ -2211,8 +2270,30 @@ impl WarRoomApp {
         }
 
         if let Some(del_id) = action_delete_id {
-            if self.stint_db.delete_stint(&del_id) {
+            if self.stint_db.delete_stint_async(&del_id) {
                 self.toast_message = Some(("🗑 Removed stint from local database".to_string(), std::time::Instant::now()));
+            }
+        }
+
+        if let Some((raw_path, setup_name, car_name)) = action_reveal_sto {
+            let car_path_hint = if !s.player_car_path.is_empty() && s.car_name == car_name {
+                s.player_car_path.as_str()
+            } else {
+                ""
+            };
+            if let Some(sto_p) = crate::setup_file::resolve_sto_file(&raw_path, &setup_name, car_path_hint, &car_name) {
+                crate::stint_db::reveal_file_in_explorer(&sto_p);
+            } else if let Some(car_dir) = crate::setup_file::resolve_car_setups_dir(&raw_path, car_path_hint, &car_name) {
+                crate::stint_db::open_folder_in_explorer(&car_dir);
+                self.toast_message = Some((
+                    format!("Opened setups folder ('{}' not found locally)", setup_name),
+                    std::time::Instant::now(),
+                ));
+            } else {
+                self.toast_message = Some((
+                    format!("⚠ Setup file '{}' was not found locally", setup_name),
+                    std::time::Instant::now(),
+                ));
             }
         }
 
@@ -2236,6 +2317,7 @@ impl WarRoomApp {
                         updated_rec_copy = Some(rec.clone());
                     }
                     if let Some(rec_copy) = updated_rec_copy {
+                        self.stint_db.mark_dirty();
                         let _ = self.stint_db.write_individual_stint_file(&rec_copy);
                         self.stint_db.save();
                     }

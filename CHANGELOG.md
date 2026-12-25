@@ -5,8 +5,9 @@ For detailed notes on the latest builds, see [RELEASE_NOTES.md](RELEASE_NOTES.md
 
 ---
 
-## [0.5.x] — Tire Telemetry Precision, Interactive .IBT Lab HUD & Zoom Controls *(v0.5.0 – v0.5.12)*
+## [0.5.x] — Tire Telemetry Precision, Interactive .IBT Lab HUD & Fast Saved Stints *(v0.5.0 – v0.5.15)*
 
+* **Fast Saved Stints UI, Virtualized Scrolling & Instant Deletions:** Eliminated per-frame recursive `.sto` folder scans, switched the Saved Stints table to virtualized scrolling with sticky headers and cached search/track filtering, and offloaded stint file cleanup and compact database writes to a background I/O worker.
 * **Exact iRacing Garage & Black-Box Tire Matching:** Locked post-stint tire wear, hot pressures, and carcass/pyrometer temperatures cleanly to the stint that just finished—including fuel-only pit stops, post-exit live SDK / fast-poll capture, unworn `100%` corners (such as LF on Dirt Late Models), and short runs with real hot temperatures—while protecting saved stints from cold setup resets or aborted out-laps.
 * **Locked Cockpit Tire Panel:** Fixed Cockpit `TIRES` to always show your latest live post-pit or garage tire readout cleanly (and stay blank on fresh sessions before your first stop).
 * **Pinned Top Telemetry HUD in `.IBT Lab`:** Added an interactive, aspect-preserving 2D Circuit Track Map (with `↺ 90°` rotation and click/drag cursor scrubbing) paired with a motorsport-standard G-G Traction Friction Circle.

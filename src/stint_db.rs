@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::settings::get_settings_dir;
@@ -77,6 +80,18 @@ struct StintDatabaseFile {
     pub records: Vec<SavedStintRecord>,
 }
 
+#[derive(serde::Serialize)]
+struct StintDatabaseFileRef<'a> {
+    version: u32,
+    records: &'a [SavedStintRecord],
+}
+
+#[derive(serde::Deserialize)]
+struct RecordIdOnly {
+    #[serde(default)]
+    id: String,
+}
+
 impl Default for StintDatabaseFile {
     fn default() -> Self {
         Self {
@@ -86,10 +101,203 @@ impl Default for StintDatabaseFile {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+enum DbIoTask {
+    DeleteFiles {
+        id: String,
+        stints_folder: PathBuf,
+        known_paths: Vec<PathBuf>,
+    },
+    SaveDatabase {
+        base_dir: PathBuf,
+        db_path: PathBuf,
+        records: Vec<SavedStintRecord>,
+    },
+    Flush(Sender<()>),
+}
+
+struct StintDbIoWorker {
+    tx: Option<Sender<DbIoTask>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StintDbIoWorker {
+    fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<DbIoTask>();
+        let handle = thread::Builder::new()
+            .name("stint-db-io".to_string())
+            .spawn(move || {
+                while let Ok(first_task) = rx.recv() {
+                    let mut pending_save: Option<(PathBuf, PathBuf, Vec<SavedStintRecord>)> = None;
+                    let mut flush_waiters: Vec<Sender<()>> = Vec::new();
+
+                    let handle_task = |task: DbIoTask,
+                                       pending_save: &mut Option<(PathBuf, PathBuf, Vec<SavedStintRecord>)>,
+                                       flush_waiters: &mut Vec<Sender<()>>| {
+                        match task {
+                            DbIoTask::DeleteFiles {
+                                id,
+                                stints_folder,
+                                known_paths,
+                            } => {
+                                remove_stint_files_on_disk(&id, &stints_folder, &known_paths);
+                            }
+                            DbIoTask::SaveDatabase {
+                                base_dir,
+                                db_path,
+                                records,
+                            } => {
+                                *pending_save = Some((base_dir, db_path, records));
+                            }
+                            DbIoTask::Flush(ack) => {
+                                flush_waiters.push(ack);
+                            }
+                        }
+                    };
+
+                    handle_task(first_task, &mut pending_save, &mut flush_waiters);
+                    // Drain any queued tasks so rapid consecutive deletes coalesce into a single DB write.
+                    while let Ok(next_task) = rx.try_recv() {
+                        handle_task(next_task, &mut pending_save, &mut flush_waiters);
+                    }
+
+                    if let Some((base_dir, db_path, records)) = pending_save {
+                        write_database_file_atomic(&base_dir, &db_path, &records);
+                    }
+                    for ack in flush_waiters {
+                        let _ = ack.send(());
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            tx: if handle.is_some() { Some(tx) } else { None },
+            handle,
+        }
+    }
+
+    fn send(&self, task: DbIoTask) -> bool {
+        if let Some(ref tx) = self.tx {
+            tx.send(task).is_ok()
+        } else {
+            false
+        }
+    }
+
+    fn flush(&self) {
+        if let Some(ref tx) = self.tx {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if tx.send(DbIoTask::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+}
+
+impl Drop for StintDbIoWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn write_database_file_atomic(base: &Path, path: &Path, records: &[SavedStintRecord]) {
+    let _ = fs::create_dir_all(base);
+    let tmp_path = base.join("stint_database.json.tmp");
+    let file_obj = StintDatabaseFileRef {
+        version: 1,
+        records,
+    };
+
+    if let Ok(json) = serde_json::to_string(&file_obj) {
+        if fs::write(&tmp_path, &json).is_ok() {
+            if fs::rename(&tmp_path, path).is_err() {
+                let _ = fs::write(path, &json);
+                let _ = fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = fs::write(path, &json);
+        }
+    }
+}
+
+fn remove_stint_files_on_disk(id: &str, stints_folder: &Path, known_paths: &[PathBuf]) {
+    let mut removed_any = false;
+    let mut checked: Vec<&Path> = Vec::with_capacity(known_paths.len());
+    for p in known_paths {
+        if checked.iter().any(|seen| *seen == p.as_path()) {
+            continue;
+        }
+        checked.push(p.as_path());
+        if fs::remove_file(p).is_ok() {
+            removed_any = true;
+        }
+    }
+
+    // Only scan stints/ if none of the known/canonical paths existed on disk (e.g., a file
+    // was manually renamed in Explorer after startup). Use a fast substring pre-filter and
+    // minimal ID-only JSON parse instead of deserializing full SavedStintRecord payloads.
+    if !removed_any && !id.is_empty() {
+        if let Ok(entries) = fs::read_dir(stints_folder) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext_ok = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.ends_with(".s4s.json") || n.ends_with(".json") || n.ends_with(".s4s"))
+                    .unwrap_or(false);
+                if !ext_ok {
+                    continue;
+                }
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if !raw.contains(id) {
+                        continue;
+                    }
+                    if let Ok(parsed) = serde_json::from_str::<RecordIdOnly>(&raw) {
+                        if parsed.id == id {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct StintDatabase {
     pub records: Vec<SavedStintRecord>,
     custom_dir: Option<PathBuf>,
+    revision: u64,
+    record_source_files: HashMap<String, Vec<PathBuf>>,
+    bg_io: Option<StintDbIoWorker>,
+}
+
+impl Clone for StintDatabase {
+    fn clone(&self) -> Self {
+        Self {
+            records: self.records.clone(),
+            custom_dir: self.custom_dir.clone(),
+            revision: self.revision,
+            record_source_files: self.record_source_files.clone(),
+            bg_io: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for StintDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StintDatabase")
+            .field("records_len", &self.records.len())
+            .field("custom_dir", &self.custom_dir)
+            .field("revision", &self.revision)
+            .finish()
+    }
 }
 
 pub fn current_unix_secs() -> u64 {
@@ -356,6 +564,34 @@ pub fn build_record_from_state(
 }
 
 impl StintDatabase {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn flush_pending_io(&self) {
+        if let Some(ref worker) = self.bg_io {
+            worker.flush();
+        }
+    }
+
+    fn record_known_file(&mut self, id: &str, path: PathBuf) {
+        if id.is_empty() {
+            return;
+        }
+        let entry = self.record_source_files.entry(id.to_string()).or_default();
+        if !entry.iter().any(|p| p == &path) {
+            entry.push(path);
+        }
+    }
+
+    fn ensure_bg_io(&mut self) -> &StintDbIoWorker {
+        self.bg_io.get_or_insert_with(StintDbIoWorker::spawn)
+    }
+
     pub fn base_dir(&self) -> PathBuf {
         self.custom_dir.clone().unwrap_or_else(get_settings_dir)
     }
@@ -381,6 +617,9 @@ impl StintDatabase {
         let mut db = Self {
             records: Vec::new(),
             custom_dir: Some(dir),
+            revision: 1,
+            record_source_files: HashMap::new(),
+            bg_io: None,
         };
 
         let path = db.db_file_path();
@@ -401,6 +640,7 @@ impl StintDatabase {
         // Also scan individual .s4s.json files in the stints/ folder so dropped files are picked up
         let _ = db.scan_stints_folder();
         db.sort_records();
+        db.mark_dirty();
         db
     }
 
@@ -410,26 +650,10 @@ impl StintDatabase {
     }
 
     pub fn save(&self) {
+        self.flush_pending_io();
         let base = self.base_dir();
-        let _ = fs::create_dir_all(&base);
         let path = self.db_file_path();
-        let tmp_path = base.join("stint_database.json.tmp");
-
-        let file_obj = StintDatabaseFile {
-            version: 1,
-            records: self.records.clone(),
-        };
-
-        if let Ok(json) = serde_json::to_string_pretty(&file_obj) {
-            if fs::write(&tmp_path, &json).is_ok() {
-                if fs::rename(&tmp_path, &path).is_err() {
-                    let _ = fs::write(&path, &json);
-                    let _ = fs::remove_file(&tmp_path);
-                }
-            } else {
-                let _ = fs::write(&path, &json);
-            }
-        }
+        write_database_file_atomic(&base, &path, &self.records);
     }
 
     pub fn record_file_path(&self, record: &SavedStintRecord) -> PathBuf {
@@ -490,41 +714,70 @@ impl StintDatabase {
         }
 
         self.sort_records();
-        let _ = self.write_individual_stint_file(&record);
+        self.mark_dirty();
+        if let Ok(written_path) = self.write_individual_stint_file(&record) {
+            self.record_known_file(&record.id, written_path);
+        }
         self.save();
     }
 
+    fn take_record_for_delete(&mut self, id: &str) -> Option<(PathBuf, Vec<PathBuf>)> {
+        let pos = self.records.iter().position(|r| r.id == id)?;
+        let rec = self.records.remove(pos);
+        self.mark_dirty();
+
+        let mut known_paths = self.record_source_files.remove(id).unwrap_or_default();
+        let canonical_path = self.record_file_path(&rec);
+        if !known_paths.iter().any(|p| p == &canonical_path) {
+            known_paths.push(canonical_path);
+        }
+        Some((self.stints_folder_path(), known_paths))
+    }
+
+    /// Synchronously deletes a stint from memory, removes its on-disk file(s), and persists `stint_database.json`.
     pub fn delete_stint(&mut self, id: &str) -> bool {
-        let mut removed_record: Option<SavedStintRecord> = None;
-        if let Some(pos) = self.records.iter().position(|r| r.id == id) {
-            removed_record = Some(self.records.remove(pos));
+        let Some((stints_folder, known_paths)) = self.take_record_for_delete(id) else {
+            return false;
+        };
+        self.flush_pending_io();
+        remove_stint_files_on_disk(id, &stints_folder, &known_paths);
+        self.save();
+        true
+    }
+
+    /// Removes a stint from memory immediately so the UI updates without stalling, and queues
+    /// file removal + coalesced `stint_database.json` persistence onto the background I/O worker.
+    pub fn delete_stint_async(&mut self, id: &str) -> bool {
+        let Some((stints_folder, known_paths)) = self.take_record_for_delete(id) else {
+            return false;
+        };
+        let base_dir = self.base_dir();
+        let db_path = self.db_file_path();
+        let records_snapshot = self.records.clone();
+        let id_owned = id.to_string();
+
+        let queued_del = self.ensure_bg_io().send(DbIoTask::DeleteFiles {
+            id: id_owned.clone(),
+            stints_folder: stints_folder.clone(),
+            known_paths: known_paths.clone(),
+        });
+        let queued_save = queued_del
+            && self.ensure_bg_io().send(DbIoTask::SaveDatabase {
+                base_dir: base_dir.clone(),
+                db_path: db_path.clone(),
+                records: records_snapshot,
+            });
+
+        if !queued_save {
+            // Fallback to synchronous persistence if the worker thread could not be spawned.
+            remove_stint_files_on_disk(&id_owned, &stints_folder, &known_paths);
+            write_database_file_atomic(&base_dir, &db_path, &self.records);
         }
-        if let Some(rec) = removed_record {
-            let individual_path = self.record_file_path(&rec);
-            let _ = fs::remove_file(individual_path);
-            // Also remove any file in stints/ whose JSON matches this id
-            if let Ok(entries) = fs::read_dir(self.stints_folder_path()) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        if let Ok(raw) = fs::read_to_string(&p) {
-                            if let Ok(parsed) = serde_json::from_str::<SavedStintRecord>(&raw) {
-                                if parsed.id == id {
-                                    let _ = fs::remove_file(&p);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            self.save();
-            true
-        } else {
-            false
-        }
+        true
     }
 
     pub fn scan_stints_folder(&mut self) -> usize {
+        self.flush_pending_io();
         let folder = self.stints_folder_path();
         let _ = fs::create_dir_all(&folder);
         let mut newly_added = 0;
@@ -533,6 +786,9 @@ impl StintDatabase {
             Ok(e) => e,
             Err(_) => return 0,
         };
+
+        let mut existing_ids: std::collections::HashSet<String> =
+            self.records.iter().map(|r| r.id.clone()).collect();
 
         for entry in entries.flatten() {
             let path = entry.path();
@@ -548,6 +804,16 @@ impl StintDatabase {
                 continue;
             }
             if let Ok(content) = fs::read_to_string(&path) {
+                // Fast path: if the JSON file already has an ID that is loaded in memory,
+                // record its path for instant future deletes and skip full deserialization.
+                if let Ok(id_only) = serde_json::from_str::<RecordIdOnly>(&content) {
+                    let trimmed_id = id_only.id.trim();
+                    if !trimmed_id.is_empty() && existing_ids.contains(trimmed_id) {
+                        self.record_known_file(trimmed_id, path);
+                        continue;
+                    }
+                }
+
                 if let Ok(mut rec) = import_from_str(&content) {
                     if rec.id.trim().is_empty() {
                         let stem = path
@@ -556,7 +822,8 @@ impl StintDatabase {
                             .unwrap_or("imported");
                         rec.id = format!("file_{}", sanitize_filename_part(stem, 32));
                     }
-                    if !self.records.iter().any(|r| r.id == rec.id) {
+                    self.record_known_file(&rec.id, path);
+                    if existing_ids.insert(rec.id.clone()) {
                         rec.stint.saved_id = rec.id.clone();
                         rec.stint.is_active = false;
                         rec.stint.is_imported = false;
@@ -572,6 +839,7 @@ impl StintDatabase {
 
         if newly_added > 0 {
             self.sort_records();
+            self.mark_dirty();
             self.save();
         }
         newly_added
@@ -581,9 +849,13 @@ impl StintDatabase {
         if is_placeholder_track(track_name) {
             return self.records.len();
         }
+        let target_key = normalize_track_key(track_name);
+        if target_key.is_empty() {
+            return 0;
+        }
         self.records
             .iter()
-            .filter(|r| tracks_match(&r.track_name, track_name))
+            .filter(|r| !is_placeholder_track(&r.track_name) && normalize_track_key(&r.track_name) == target_key)
             .count()
     }
 
@@ -591,12 +863,20 @@ impl StintDatabase {
         if is_placeholder_track(track_name) {
             return None;
         }
+        let target_track_key = normalize_track_key(track_name);
+        if target_track_key.is_empty() {
+            return None;
+        }
         let has_car = !car_name.trim().is_empty() && car_name != "—" && car_name != "...";
+        let target_car_key = if has_car { normalize_track_key(car_name) } else { String::new() };
 
         // 1. Exact Track + Car match (records are already sorted newest first)
-        if has_car {
+        if has_car && !target_car_key.is_empty() && target_car_key != "car" {
             for r in &self.records {
-                if tracks_match(&r.track_name, track_name) && cars_match(&r.car_name, car_name) {
+                if !is_placeholder_track(&r.track_name)
+                    && normalize_track_key(&r.track_name) == target_track_key
+                    && normalize_track_key(&r.car_name) == target_car_key
+                {
                     let rate = r.stint.fuel_per_lap();
                     if rate > 0.005 && rate < 25.0 {
                         return Some(rate);
@@ -608,7 +888,7 @@ impl StintDatabase {
         // 2. Fallback to Track match if Car wasn't specified yet
         if !has_car {
             for r in &self.records {
-                if tracks_match(&r.track_name, track_name) {
+                if !is_placeholder_track(&r.track_name) && normalize_track_key(&r.track_name) == target_track_key {
                     let rate = r.stint.fuel_per_lap();
                     if rate > 0.005 && rate < 25.0 {
                         return Some(rate);
@@ -629,11 +909,69 @@ impl StintDatabase {
             None => return 0,
         };
 
+        let corners_differ = |a: &crate::models::TireCornerData, b: &crate::models::TireCornerData| -> bool {
+            !a.matches_wear_and_temps(b) || (a.pressure - b.pressure).abs() > 0.5
+        };
+
         let mut updated_count = 0;
         for stint in &player.stints {
             if stint.is_imported || stint.laps_completed < 1 {
                 continue;
             }
+
+            // Fast path: check if an existing record already matches without cloning StintData every frame.
+            let candidate_id = if !stint.saved_id.is_empty() {
+                stint.saved_id.clone()
+            } else {
+                deterministic_live_stint_id(
+                    s.session_run_token,
+                    s.session_id,
+                    s.subsession_id,
+                    s.session_num,
+                    s.player_car_idx,
+                    stint.stint_number,
+                )
+            };
+
+            let resolved_setup_name = if !stint.setup_name.is_empty()
+                && stint.setup_name != "—"
+                && stint.setup_name != "Baseline"
+            {
+                stint.setup_name.as_str()
+            } else if !player.setup_name.is_empty()
+                && player.setup_name != "—"
+                && player.setup_name != "Baseline"
+            {
+                player.setup_name.as_str()
+            } else if !s.player_setup_name.is_empty() && s.player_setup_name != "Baseline" {
+                s.player_setup_name.as_str()
+            } else {
+                "Baseline"
+            };
+
+            if let Some(existing) = self.records.iter().find(|r| r.id == candidate_id) {
+                let tires_effectively_same = if existing.stint.tires.has_real_wear() && !stint.tires.has_real_wear() {
+                    true
+                } else if existing.stint.tires.has_wear_or_temps() && !stint.tires.has_wear_or_temps() {
+                    true
+                } else {
+                    existing.stint.tires.has_data == stint.tires.has_data
+                        && !corners_differ(&existing.stint.tires.lf, &stint.tires.lf)
+                        && !corners_differ(&existing.stint.tires.rf, &stint.tires.rf)
+                        && !corners_differ(&existing.stint.tires.lr, &stint.tires.lr)
+                        && !corners_differ(&existing.stint.tires.rr, &stint.tires.rr)
+                };
+
+                if existing.stint.laps_completed == stint.laps_completed
+                    && tires_effectively_same
+                    && existing.stint.notes == stint.notes
+                    && existing.setup_name == resolved_setup_name
+                    && (existing.stint.fuel_used - stint.fuel_used).abs() <= 0.01
+                {
+                    continue;
+                }
+            }
+
             let mut rec = build_record_from_state(s, s.player_car_idx, stint);
             if let Some(existing) = self.records.iter().find(|r| r.id == rec.id) {
                 // If existing saved record already has real post-stint wear (<99.5%),
@@ -648,9 +986,6 @@ impl StintDatabase {
             if rec.stint.laps_completed > 0 {
                 rec.stint.tires.sanitize_for_completed_stint();
             }
-            let corners_differ = |a: &crate::models::TireCornerData, b: &crate::models::TireCornerData| -> bool {
-                !a.matches_wear_and_temps(b) || (a.pressure - b.pressure).abs() > 0.5
-            };
             let needs_write = match self.records.iter().find(|r| r.id == rec.id) {
                 None => true,
                 Some(existing) => {
@@ -1234,5 +1569,111 @@ mod tests {
         assert!(target.join("stint_database.json").exists());
         assert!(target.join("stints").join("track_test_S1.s4s.json").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_delete_stint_async_coalesces_and_removes_tracked_files() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "s4s_async_del_test_{}_{}",
+            std::process::id(),
+            current_unix_millis()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let mut db = StintDatabase::load_from_dir(temp_dir.clone());
+        let make_rec = |id: &str, track: &str| {
+            let mut stint = StintData::default();
+            stint.stint_number = 1;
+            stint.laps_completed = 5;
+            stint.lap_times = vec![30.0; 5];
+            stint.fast_lap = 29.5;
+            SavedStintRecord {
+                id: id.to_string(),
+                saved_at_unix: 1700000000,
+                saved_at_display: "2026-10-25 12:00".to_string(),
+                track_name: track.to_string(),
+                driver_name: "Tester".to_string(),
+                setup_name: "Race_v1".to_string(),
+                stint,
+                ..Default::default()
+            }
+        };
+
+        let r1 = make_rec("del_async_1", "Daytona International Speedway");
+        let r2 = make_rec("del_async_2", "Daytona International Speedway");
+        let r3 = make_rec("del_async_3", "Bristol Motor Speedway");
+        db.upsert_stint(r1.clone());
+        db.upsert_stint(r2.clone());
+        db.upsert_stint(r3.clone());
+
+        // Drop an extra custom-named file in stints/ and scan so it is tracked by id
+        let custom_file = db.stints_folder_path().join("teammate_dropped_copy.s4s.json");
+        let r4 = make_rec("del_async_4_dropped", "Charlotte Motor Speedway");
+        fs::write(&custom_file, serde_json::to_string_pretty(&r4).unwrap()).unwrap();
+        assert_eq!(db.scan_stints_folder(), 1);
+        assert_eq!(db.records.len(), 4);
+
+        let rev_before = db.revision();
+        assert!(db.delete_stint_async("del_async_1"));
+        assert!(db.delete_stint_async("del_async_2"));
+        assert!(db.delete_stint_async("del_async_4_dropped"));
+        assert!(!db.delete_stint_async("nonexistent_id"));
+        assert!(db.revision() > rev_before);
+        assert_eq!(db.records.len(), 1);
+        assert_eq!(db.records[0].id, "del_async_3");
+
+        db.flush_pending_io();
+        assert!(!db.record_file_path(&r1).exists());
+        assert!(!db.record_file_path(&r2).exists());
+        assert!(!custom_file.exists());
+        assert!(db.record_file_path(&r3).exists());
+
+        let reloaded = StintDatabase::load_from_dir(temp_dir.clone());
+        assert_eq!(reloaded.records.len(), 1);
+        assert_eq!(reloaded.records[0].id, "del_async_3");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_delete_stint_removes_post_startup_renamed_file() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "s4s_renamed_del_test_{}_{}",
+            std::process::id(),
+            current_unix_millis()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let mut db = StintDatabase::load_from_dir(temp_dir.clone());
+        let mut stint = StintData::default();
+        stint.stint_number = 1;
+        stint.laps_completed = 3;
+        stint.lap_times = vec![20.0; 3];
+        stint.fast_lap = 19.8;
+
+        let rec = SavedStintRecord {
+            id: "renamed_on_disk_s1".to_string(),
+            saved_at_unix: 1700000100,
+            saved_at_display: "2026-10-25 13:00".to_string(),
+            track_name: "Martinsville Speedway".to_string(),
+            driver_name: "Tester".to_string(),
+            setup_name: "ShortTrack".to_string(),
+            stint,
+            ..Default::default()
+        };
+        db.upsert_stint(rec.clone());
+
+        let orig_path = db.record_file_path(&rec);
+        let renamed_path = db.stints_folder_path().join("manually_renamed_after_load.s4s.json");
+        fs::rename(&orig_path, &renamed_path).unwrap();
+        assert!(renamed_path.exists());
+
+        assert!(db.delete_stint("renamed_on_disk_s1"));
+        assert!(!renamed_path.exists());
+
+        let reloaded = StintDatabase::load_from_dir(temp_dir.clone());
+        assert!(reloaded.records.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

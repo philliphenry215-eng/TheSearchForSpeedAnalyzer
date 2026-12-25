@@ -247,6 +247,18 @@ pub(crate) fn setup_custom_style(ctx: &egui::Context, settings: &AppSettings) {
 }
 
 
+#[derive(Default)]
+pub(crate) struct StintDbUiCache {
+    pub(crate) initialized: bool,
+    pub(crate) db_revision: u64,
+    pub(crate) track_name: String,
+    pub(crate) filter_current_track: bool,
+    pub(crate) search_query: String,
+    pub(crate) current_track_count: usize,
+    pub(crate) filtered_indices: Vec<usize>,
+    pub(crate) filtered_track_matches: Vec<bool>,
+}
+
 pub(crate) struct WarRoomApp {
     pub(crate) state: Arc<Mutex<WarRoomState>>,
     pub(crate) settings: AppSettings,
@@ -280,6 +292,7 @@ pub(crate) struct WarRoomApp {
     pub(crate) show_stint_db_modal: bool,
     pub(crate) stint_db_filter_current_track: bool,
     pub(crate) stint_db_search_query: String,
+    pub(crate) stint_db_ui_cache: StintDbUiCache,
 }
 
 pub(crate) fn load_logo_texture(ctx: &egui::Context, is_dark: bool) -> Option<egui::TextureHandle> {
@@ -713,6 +726,7 @@ impl WarRoomApp {
             show_stint_db_modal: false,
             stint_db_filter_current_track: true,
             stint_db_search_query: String::new(),
+            stint_db_ui_cache: StintDbUiCache::default(),
         }
     }
 
@@ -751,6 +765,7 @@ impl WarRoomApp {
             show_stint_db_modal: false,
             stint_db_filter_current_track: true,
             stint_db_search_query: String::new(),
+            stint_db_ui_cache: StintDbUiCache::default(),
         }
     }
 
