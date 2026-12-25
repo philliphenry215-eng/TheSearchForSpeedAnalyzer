@@ -87,3 +87,4 @@ cargo build --release
 ### Packaging Windows Releases:
 * Inno Setup script is at `installer.iss`.
 * Executable output resides in `target/release/SearchForSpeedAnalyzer.exe`.
+* On every version bump, prepend a `# The Search For Speed Analyzer — vX.Y.Z` section to `RELEASE_NOTES.md` and keep only the latest 3 releases (both `.github/workflows/release.yml` and the in-app Release Notes modal also auto-cap display to 3 releases).

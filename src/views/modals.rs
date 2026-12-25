@@ -166,6 +166,32 @@ impl WarRoomApp {
             });
     }
 
+    fn trim_release_notes_to_latest(notes: &str, max_releases: usize) -> String {
+        if max_releases == 0 {
+            return String::new();
+        }
+        let mut kept: Vec<&str> = Vec::new();
+        let mut section_count = 0usize;
+        for line in notes.lines() {
+            if line.trim_start().starts_with("# ") {
+                section_count += 1;
+                if section_count > max_releases {
+                    break;
+                }
+            }
+            kept.push(line);
+        }
+        while let Some(&last) = kept.last() {
+            let trimmed = last.trim();
+            if trimmed.is_empty() || trimmed == "---" {
+                kept.pop();
+            } else {
+                break;
+            }
+        }
+        kept.join("\n")
+    }
+
     pub(crate) fn render_release_notes_modal(&mut self, ctx: &egui::Context) {
         if !self.show_release_notes_modal {
             return;
@@ -180,13 +206,14 @@ impl WarRoomApp {
         let btn_h = self.settings.ui_btn_height(28.0);
 
         let embedded_notes = include_str!("../../RELEASE_NOTES.md");
-        let (display_title, display_body, html_url) = if let Some(ref custom) = self.release_notes_custom_content {
+        let (display_title, raw_body, html_url) = if let Some(ref custom) = self.release_notes_custom_content {
             ("Release Notes".to_string(), custom.clone(), "https://github.com/philliphenry215-eng/TheSearchForSpeedAnalyzer/releases".to_string())
         } else if let updater::UpdateStatus::UpdateAvailable(info) = &self.updater.status {
             (info.name.clone(), if !info.body.is_empty() { info.body.clone() } else { embedded_notes.to_string() }, info.html_url.clone())
         } else {
             (format!("What's New in v{}", updater::CURRENT_VERSION), embedded_notes.to_string(), format!("https://github.com/philliphenry215-eng/TheSearchForSpeedAnalyzer/releases/tag/v{}", updater::CURRENT_VERSION))
         };
+        let display_body = Self::trim_release_notes_to_latest(&raw_body, 3);
 
         let col_scale = self.settings.ui_col_scale();
         let modal_w = (580.0 * col_scale).min(ctx.screen_rect().width() - 40.0);
@@ -2348,5 +2375,28 @@ impl WarRoomApp {
         if !is_open || close_modal {
             self.show_stint_db_modal = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod release_notes_tests {
+    use super::WarRoomApp;
+
+    #[test]
+    fn test_trim_release_notes_to_latest_three() {
+        let sample = "# Release v4\n* Item 4\n\n---\n\n# Release v3\n* Item 3\n\n---\n\n# Release v2\n* Item 2\n\n---\n\n# Release v1\n* Item 1\n";
+        let trimmed = WarRoomApp::trim_release_notes_to_latest(sample, 3);
+        assert!(trimmed.contains("# Release v4"));
+        assert!(trimmed.contains("# Release v3"));
+        assert!(trimmed.contains("# Release v2"));
+        assert!(!trimmed.contains("# Release v1"));
+        assert!(!trimmed.trim_end().ends_with("---"));
+
+        let embedded = include_str!("../../RELEASE_NOTES.md");
+        let section_count = embedded
+            .lines()
+            .filter(|l| l.trim_start().starts_with("# "))
+            .count();
+        assert_eq!(section_count, 3, "RELEASE_NOTES.md should contain exactly the latest 3 releases");
     }
 }

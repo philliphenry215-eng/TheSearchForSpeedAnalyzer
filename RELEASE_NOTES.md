@@ -1,3 +1,13 @@
+# The Search For Speed Analyzer — v0.5.16
+
+### Automatic Latest-3 Release Notes Rotation:
+* **Auto-Capped GitHub & In-App Release Notes:**
+  * Added automatic 3-release trimming in both the GitHub Actions release workflow and the in-app **Release Notes & What's New** modal so release history always rotates cleanly to the latest 3 releases without accumulating stale entries.
+* **Synced Release History:**
+  * Backfilled the missing `v0.5.14` and `v0.5.13` highlights so release notes stay accurate across GitHub and in-app update previews.
+
+---
+
 # The Search For Speed Analyzer — v0.5.15
 
 ### Fast Saved Stints Browser, Smooth Scrolling & Instant Deletions:
@@ -10,32 +20,11 @@
 
 ---
 
-# The Search For Speed Analyzer — v0.5.12
+# The Search For Speed Analyzer — v0.5.14
 
-### Immediate Post-Exit Tire Checks & Pit-Exit Popup Focus:
-* **Faster Post-Exit Tire Capture (`Esc`):**
-  * Cockpit `TIRES` and Stint Log tires now continue checking live SDK wear/temperatures immediately after exiting the car (with upward carcass-temp validation so cold resets never overwrite real data), paired with a 200 ms / 6-second post-exit `CarSetup` YAML burst poll so measurements latch as soon as iRacing publishes them.
-* **Pit-Exit-Only Floating Tire Popup:**
-  * Kept the floating post-pit Tire Popup strictly tied to **Pit Exit** (driving back out onto the track) so it never pops up uninvited when exiting the car or opening the Garage.
-
----
-
-# The Search For Speed Analyzer — v0.5.11
-
-### Seamless 100% Corner & Short-Stint Tire Capture:
-* **Unworn `100%` Corners Now Update Immediately on Pit Stops:**
-  * Fixed an issue (notably on Dirt Late Models where `LF` often stays at `100%` while `RF`/`LR`/`RR` wear to `99%`–`95%`) where individual `100%` corners waited until you opened the Garage before appearing.
-  * Pit-stall detection now evaluates service across all 4 corners as one set, attaching `100%` wear, temperatures, and pressures right alongside worn corners immediately in the pit stall.
-* **Short-Run `100%` Stints with Hot Temperatures:**
-  * Short runs where all 4 corners remain at `100%` tread—whether captured in the pit stall via carcass temperature jump or in the Garage with real thermal spread—now attach cleanly and survive local Stint DB sync, while uniform cold setup resets continue to be ignored.
-
----
-
-# The Search For Speed Analyzer — v0.5.10
-
-### Instant Garage & Pit-Exit Tire Latching + Clean Release History:
-* **Immediate Garage Tire Capture on Exit-Car (`Esc`):**
-  * Eliminated a frame-ordering delay where exiting the car on the same tick iRacing published garage tire measurements could skip attaching those tires until the next YAML refresh.
-  * Exiting the car now forces an immediate YAML check and UI refresh so wear, hot pressures, and pyrometer temperatures attach right away.
-* **4-Corner Garage Tire Validity & Doc Cleanup:**
-  * Ensured garage tire detection checks all 4 corners consistently, and streamlined `RELEASE_NOTES.md` and `CHANGELOG.md` into clean driver-focused highlights.
+### Post-Exit Garage CarSetup Tire Sync Reliability:
+* **Fixed Exit-Car (`Esc`) CarSetup Tire Sync Race:**
+  * Prevented pre-existing worn garage data from prematurely consuming fresh post-stint `CarSetup` updates when laps were already completed before exiting the car.
+  * Preserved finalized Garage wear, temperatures, and hot pressures cleanly without locking provisional readings early or downgrading real wear (`< 99.5%`) to cooler/unworn setup resets.
+* **Improved Corner Tire YAML Matching:**
+  * Ranked recursive `CarSetup` corner lookups so full tire measurements take priority over partial or unrelated nodes.
